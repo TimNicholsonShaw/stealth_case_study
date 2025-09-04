@@ -1,0 +1,291 @@
+---
+title: "sgRNA and Effector Screen "
+output: 
+  pdf_document:
+    latex_engine: xelatex
+---
+
+
+```{r}
+options(warn = -1)
+suppressMessages(library(tidyverse))
+library(ggplot2)
+library(readxl)
+library(gghighlight)
+library(knitr)
+library(wesanderson)
+library(stringr)
+library(tinytex)
+
+wes_pal <- wes_palette("Darjeeling1")
+
+```
+
+# Flow Quality Control
+```{r}
+# read in data and fix column names
+suppressMessages(flow_df <- read_excel(
+  "Case study_ Target X data [August 2025].xlsx", sheet=1)
+  )
+names(flow_df) <- c("well_position", 
+                    "sgRNA", 
+                    "effector", 
+                    "sample_name", 
+                    "mch_mean", 
+                    "bfp_mean", 
+                    "bfp_geo_mean", 
+                    "mch_geo_mean", 
+                    "cells_freq_of_parent", 
+                    "count")
+flow_df <- flow_df %>%
+  mutate(sgRNA = str_replace(sgRNA, ">", ""), 
+         sample_name = str_replace(sample_name, ">", "")) %>%
+  mutate(Replicate=c(rep(1, 48), rep(2,48)))
+# I'm assuming that the first 48 samples are replicate 1 and the next 48 are 2
+```
+
+
+## Counts data
+```{r}
+# check count and cells freq of parent
+flow_df %>%
+  ggplot(aes(x=cells_freq_of_parent, y=count, color=sgRNA)) +
+  geom_point() +
+  ylim(0,15000) +
+  xlim(0,100) +
+  gghighlight(sgRNA=="UT" | sgRNA=="TargetX_cDNA", use_direct_label=FALSE) +
+  theme_minimal() +
+  scale_color_manual(values=wes_pal) +
+  xlab("Frequency of Parent") +
+  ylab("Count")
+```
+Samples with high cell counts are untreated samples. Likely because
+transfection impacts cell viability. The transfected cDNA positive control also
+has higher viability which suggests that transfection of the guide RNA and
+dCas9 has a negative impact on cell viability as well. None of this is terribly surprising.
+
+
+## 2D fluorescence data
+```{r}
+# plot BFP vs mCh, geometric mean
+flow_df %>%
+  ggplot(aes(x=mch_geo_mean, y=bfp_geo_mean)) +
+  geom_point() +
+  theme_minimal() +
+  ylab("BFP Geometric Mean") +
+  xlab("mCherry Geometric Mean")
+```
+There is a population of samples that are grouped in the mCherry+ BFP+ quadrant.
+Untreated samples show no signal as expected and the TargetX_cDNA positive is
+negative for BFP. Other samples outside the double positive quadrant should
+be flagged and may indicate that those samples had some experimental trouble.
+Gating values were determined by looking at the plot
+
+## High confidence samples
+```{r}
+# visually determined cutoffs
+mch_cutoff = 14500
+bfp_cutoff = 600
+
+# plot BFP vs mCh with cutoffs
+flow_df %>%
+  ggplot(aes(x=mch_geo_mean, y=bfp_geo_mean)) +
+  geom_point() +
+  theme_minimal() +
+  geom_vline(xintercept=mch_cutoff, linetype=2, alpha= 0.3) +
+  geom_hline(yintercept=bfp_cutoff, linetype=2, alpha=0.3) +
+  gghighlight(mch_geo_mean>mch_cutoff, bfp_geo_mean > bfp_cutoff) +
+  ylab("BFP Geometric Mean") +
+  xlab("mCherry Geometric Mean")
+
+```
+
+## Potentially problematic samples
+```{r}
+problem_samples <- flow_df %>%
+  filter((mch_geo_mean < mch_cutoff | bfp_geo_mean < bfp_cutoff) & (sgRNA!="UT" & sgRNA!="TargetX_cDNA")) %>%
+  select(sample_name, Replicate)
+problem_samples
+```
+12 samples potentially had transfection issues, they should be examined more.
+All of the problematic samples are TargetX_Pool sgRNA which might point to 
+something weird with the pooled transfection.
+
+# qPCR analysis
+
+## Combining qPCR data
+```{r}
+# Bind all rows together to make one large table
+qPCR_df <- read_excel("Case study_ Target X data [August 2025].xlsx", sheet=2, skip=23) %>%
+  mutate(Day=6) %>%
+  bind_rows(
+    read_excel("Case study_ Target X data [August 2025].xlsx", sheet=3, skip=23) %>%
+      mutate(Day=9)
+  ) %>%
+  bind_rows(
+    read_excel("Case study_ Target X data [August 2025].xlsx", sheet=4, skip=23) %>%
+      mutate(Day=12)
+  ) %>%
+  bind_rows(
+    read_excel("Case study_ Target X data [August 2025].xlsx", sheet=5, skip=23) %>%
+      mutate(Day=19)
+  ) %>%
+  bind_rows(
+    read_excel("Case study_ Target X data [August 2025].xlsx", sheet=6, skip=23) %>%
+      mutate(Day=22)
+  ) %>%
+  mutate(Cq=as.numeric(Cq)) %>%
+  mutate(Sample = str_replace(Sample, ">", "")) %>% # fix sample names
+  separate_wider_delim(Sample,   # split sample names to get replicate numbers
+                       delim="_Rep0", 
+                       names=c("sgRNA", "Replicate"), 
+                       too_few="align_start",
+                       cols_remove = FALSE) %>%
+  mutate(Replicate=as.numeric(Replicate))
+```
+## Amplification Status quality control
+```{r}
+qPCR_df %>%
+  ggplot(aes(x=`Amp Status`, fill=Target)) +
+  geom_histogram(stat="count") +
+  theme_minimal()
+
+qPCR_df %>%
+  ggplot(aes(x=Target, y=Cq, color=`Amp Status`)) +
+  geom_jitter()+
+  theme_minimal()
+```
+A large proportion of the qPCR samples failed to amplify. The
+failed amplifications are almost exclusively for TargetX. It suggests that 
+we're seeing amplification with ActB for samples but not for TargetX. My 
+interpretation would be that TargetX is poorly expressed at basal levels and
+is sometimes below the detection level of the assay. The qPCR primers may need
+to be revisited to increase sensitivity or the RT-qPCR might need to be run 
+with a greater amount of starting material. The no amp samples are unable to
+be analyzed, but I'll retain the inconclusive samples to try to draw some 
+insights from the data. Limiting to only samples that passed AMP will eliminate 
+too much data to draw meaningful conclusions. This may make normalization to 
+control (pG1-nt) a little sketchier, but normalizing to a bad number is still useful in a screening assay. 
+
+
+## Typical delta delta ct calculation
+```{r}
+RQ_df <- qPCR_df %>%
+  group_by(`Well Position`, Day, Replicate, Target) %>%
+  filter(`Amp Status`!="NO_AMP") %>%
+  ungroup(Target) %>%
+  # removes any samples where either ActB or TargetX is NO_AMP
+  filter(n()==2) %>% 
+  mutate(dCt=Cq-Cq[Target=="ActB"]) %>%
+  group_by(Day, Replicate) %>%
+  mutate(normalize_to=str_detect(sgRNA,"pG1-nt")) %>%
+  filter(!is.na(dCt), Target!="ActB") %>%
+  mutate(ddCt=dCt-mean(dCt[normalize_to==T])) %>%
+  mutate(RQ=2^-ddCt)
+```
+
+## Positive control
+```{r}
+RQ_df %>%
+  filter(sgRNA=="TargetX_cDNA") %>%
+  ggplot(aes(x=factor(Day), y=log(RQ), color=factor(Replicate))) +
+  geom_jitter(width=0.2) +
+  theme_minimal() +
+  geom_hline(yintercept=log(1), linetype=2, alpha=0.6) +
+  xlab("Day") +
+  ylab("ln(RQ)") +
+  ggtitle("TargetX_cDNA") +
+  labs(color = "Replicate")
+```
+With assays with so few data points, my preference is typically to show all the
+points. I find that simply showing the mean and error can obfuscate the data 
+and make it more difficult to draw actionable conclusions. Unsurprisingly, the
+levels of TargetX are substantially increased at day 6; however, by day 12 the
+expression has increased again. My expectation would be that the level of 
+TargetX would remain low after the initial spike. Without knowing the identity
+of TargetX and the possible pathways that might be impacted. Note that many data
+points are dropped for lack of amplification.
+
+## sgRNA screen
+```{r fig.align="center", echo = FALSE,fig.height = 6}
+RQ_df %>%
+  filter(str_detect(sgRNA, "TargetX"), sgRNA!="TargetX_cDNA") %>%
+  ggplot(aes(x=factor(Day), y=log(RQ), color=factor(Replicate))) +
+  geom_jitter(width=0.3) +
+  facet_wrap(~sgRNA, ncol=5) +
+  theme_minimal() +
+  theme(panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5)) +
+  geom_hline(yintercept=log(1), linetype=2, alpha=0.6) +
+  xlab("Day") +
+  ylab("ln(RQ)") +
+  ggtitle("sgRNA screen") +
+  labs(color = "Replicate")
+```
+Looking at the data from the sgRNA screen, we can see a substantial amount of
+missing data points because of lack of amplification. There are also some data
+points that are substantially different within technical replicates and between
+biological replicates. Many of these would likely be detected as outliers using
+most outlier detection methods, but my usual policy is to not drop data points
+unless I have a good experimental reason to do so (like lack of amplification).
+If we wanted to remove outliers statistically, we could do so within technical 
+replicates using some multiple of the Z-score.
+
+```{r fig.align="center", echo = FALSE,fig.width = 3}
+RQ_df %>%
+  filter(str_detect(sgRNA, "TargetX"), sgRNA!="TargetX_cDNA", Day==6) %>%
+  ggplot(aes(x=factor(Replicate), y=sgRNA, fill=log(RQ))) +
+  geom_tile() +
+  theme_minimal() +
+  scale_fill_gradient2(low=wes_pal[5], high=wes_pal[1], mid="white") +
+  labs(fill = "ln(RQ)") +
+  xlab("Replicate")
+```
+For the sgRNA screen, we're most interested in identifying potent sgRNAs using
+immediate effects so we can simplify our comparison by just examining the
+day 6 data. There are a few sgRNAs that show quite a bit of variation between
+replicates that would likely benefit from being repeated. sgRNA 18 in particular
+since it showed high activity in replicate 2, but none in replicate 1. From
+this data, I would be most excited about moving forward with 12, 11, 21, 10, and
+14 in that order. If these numerical identifiers represent a tiling approach
+and are in order, it would be stronger evidence for the 10, 11, 12, 14 cluster
+because it would point to a region of the target gene that is receptive to 
+sgRNA.
+
+## Effector screen
+```{r}
+RQ_df %>%
+  filter(!str_detect(sgRNA, "TargetX"), sgRNA != "Untransfected") %>%
+  ggplot(aes(x=factor(Day), y=log(RQ), color=factor(Replicate))) +
+  geom_jitter(width=0.3) +
+  facet_wrap(~sgRNA, ncol=4) +
+  theme_minimal() +
+  theme(panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5)) +
+  geom_hline(yintercept=log(1), linetype=2, alpha=0.6) +
+  xlab("Day") +
+  ylab("ln(RQ)") +
+  ggtitle("Effector screen") +
+  labs(color = "Replicate")
+```
+```{r}
+RQ_df %>%
+  filter(!str_detect(sgRNA, "TargetX"), sgRNA != "Untransfected", !is.nan(RQ)) %>%
+  ggplot(aes(x=factor(Replicate), y=sgRNA, fill=log(RQ))) +
+  geom_tile() +
+  facet_wrap(~Day, nrow=1) +
+  scale_fill_gradient2(low=wes_pal[5], high=wes_pal[1], mid="white") +
+  ylab("Effector") +
+  xlab("Replicate") +
+  labs(fill = "ln(RQ)")
+```
+A lot of data points have been dropped because of lack of amplification which
+makes interpretation difficult. From this data, I'm most excited about P18848 
+which shows potent initial activation and has some data to support sustained activation through day 22. Other effectors of potential interest are NFZ and
+Q2HR71 (merged), but they have contradictory replicates.
+
+# Summary
+There were some problems with the assay. Of most concern is the qPCR samples 
+that didn't work. This could be addressed experimentally by re-designing
+the primer pairs or increasing the of RNA used in the assay. Regardless, the
+assay does show some promising sgRNA and effectors. Namely, sgRNA 12, 11, 21, 
+10, and 14 and effector P18848. Some other potential other useful effectors may
+be NFZ and Q2HR71 (merged), but they would need to be re-screened. 
